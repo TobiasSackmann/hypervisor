@@ -162,7 +162,7 @@ Architecture references:
 ## Current implementation: QEMU launcher and KVM learning prototype
 
 The first QEMU backend boots an x86-64 live ISO in the foreground. It uses KVM,
-256 MiB RAM, one vCPU, no networking, and the terminal console. Install
+256 MiB RAM, one vCPU, no networking, and a serial console on a Unix socket. Install
 `qemu-system-x86_64` and provide read/write access to `/dev/kvm` on an x86-64 Linux
 host. Software emulation is not used as a fallback.
 
@@ -179,31 +179,66 @@ used Alpine 3.24.4, with SHA-256:
 cargo run -- qemu /path/to/alpine-virt-x86_64.iso
 ```
 
-Log in as `root` (no password on the untouched live image), then use `poweroff`
-to shut down. QEMU also supports Ctrl+A, release, then X to terminate immediately;
-terminal software may intercept that shortcut. There is no persistent guest disk,
-so changes inside the live guest are lost after shutdown. The Rust launcher starts QEMU with `Command::spawn()`, then calls `Child::wait()`
-and reports an unsuccessful process exit as an error.
+The launcher prints the guest console socket path. In a second terminal on the
+host, connect to that path (requires `socat`):
+
+```sh
+socat STDIO,raw,echo=0 UNIX-CONNECT:/tmp/hypervisor-XXXXXX/console.sock
+```
+
+Use the actual printed path. Press Enter if the login prompt is not visible.
+Log in as `root` (no password on the untouched live image). There is no persistent
+guest disk, so changes inside the live guest are lost after shutdown.
+
+The first terminal stays available for the Rust control prompt:
+
+| Command | Behavior |
+| --- | --- |
+| `status` | Query the QEMU execution state, not guest readiness. |
+| `pause` / `resume` | Pause or resume guest execution through QMP. |
+| `shutdown` | Send `system_powerdown`, then wait up to 20 seconds for QEMU to exit. On timeout, return to the prompt without forcing termination. |
+| `force-stop` | Kill and reap QEMU, then leave the control loop successfully and clean up runtime files. |
+| `help` | List available commands. |
+
+For graceful shutdown of the tested Alpine live guest, start its ACPI handler
+inside the guest before issuing `shutdown` at the Rust prompt:
+
+```sh
+rc-service acpid start
+```
+
+Alternatively, run `poweroff` inside the guest. If QEMU exits while the Rust
+prompt is waiting for input, press Enter there so the loop checks the process.
+Closing control input is currently treated as an error and terminates QEMU.
 
 This is a foreground learning step, not yet the long-running management service.
-The launcher now creates a private per-VM Unix socket directory, negotiates QMP,
-and prints `QMP VM status: running` (or the observed QEMU state) before waiting for
-shutdown. Connection and response waits are bounded; failed QMP setup terminates
-and reaps QEMU. Runtime files are removed after exit. The initial query is not a
-guest-readiness check: Alpine may still be booting. QMP events are currently
-skipped during requests; continuous monitoring and control remain future work.
+The launcher starts QEMU with `Command::spawn()`, creates a private per-VM runtime
+directory with separate QMP and console sockets, negotiates QMP, and prints the
+QEMU version. It uses `Child::try_wait()` to check for process exit between input
+commands. Connection and response waits are bounded. Setup or fatal control errors
+terminate and reap QEMU; valid QMP command rejections are displayed and leave the
+control loop running. Runtime files are removed on normal cleanup, or retained
+if process cleanup fails. QMP events are skipped during requests; continuous
+monitoring remains future work.
+
+The current QEMU product path consists of:
+
+| File | Responsibility |
+| --- | --- |
+| [`src/main.rs`](src/main.rs) | CLI argument parsing and dispatch to `qemu` or `kvm-demo`. |
+| [`src/qemu.rs`](src/qemu.rs) | QEMU launch, runtime resources, interactive commands, and process lifecycle. |
+| [`src/qemu/qmp.rs`](src/qemu/qmp.rs) | Synchronous JSON/QMP connection, negotiation, request IDs, and typed command rejection. |
 
 Persisted VM definitions, configurable resources, and multi-VM management remain
-planned. [`src/qemu.rs`](src/qemu.rs) contains the backend separately from
-CLI dispatch in [`src/main.rs`](src/main.rs), so later clients can reuse it.
-[`src/qemu/qmp.rs`](src/qemu/qmp.rs) holds the synchronous QMP client, using
-`serde_json` for messages and `tempfile` for private runtime directories.
+planned. The interactive UI and lifecycle logic still share `src/qemu.rs`; further
+separation is needed for later clients. `serde_json` handles messages and
+`tempfile` provides private runtime directories.
 
 The existing direct-KVM prototype remains available through `kvm-demo`. The code
 map and limitations below describe that prototype; neither backend yet implements
 the Raspberry Pi milestone.
 
-## Current MVP
+## Direct-KVM learning prototype
 
 The current code starts one tiny x86 guest through `/dev/kvm`:
 
@@ -233,7 +268,7 @@ The serial console collects a complete message, ignores other ports, and replace
 invalid UTF-8 when displaying output. It is a byte collector, not a full UART
 device model.
 
-## Code map
+## Direct-KVM code map
 
 Start with [`run_hello_vm()`](src/kvm/vm.rs), which connects these components:
 
@@ -251,7 +286,7 @@ Guest addresses refer to the guest's physical address space. KVM maps these to
 memory owned by the host process. `GuestRam` must stay alive while KVM uses that
 mapping; the current run function keeps it alive throughout vCPU execution.
 
-## Run
+## Run the direct-KVM demo
 
 Use an x86-64 Linux host with KVM available, hardware virtualization enabled, and
 read/write access to `/dev/kvm`. Building requires a Rust toolchain supporting
@@ -275,7 +310,7 @@ remain constants in [`src/guest/code.rs`](src/guest/code.rs).
 
 ## Tests and manual smoke test
 
-Run the six unit tests without access to `/dev/kvm`:
+Run the nine unit tests without access to `/dev/kvm`:
 
 ```sh
 cargo test --all-targets --all-features
@@ -283,7 +318,10 @@ cargo test --all-targets --all-features
 
 They cover the generated COM1 setup, per-byte instructions, halting with an empty
 message, serial port filtering, byte collection, and invalid UTF-8 handling.
-They do not execute a VM or verify the KVM memory and register setup.
+Three additional QMP tests cover negotiation and response matching around events,
+typed command rejection followed by a successful request on the same connection,
+and invalid greetings/EOF. The tests require local Unix socket support. They do
+not execute a VM or verify the KVM memory and register setup.
 
 On a KVM host, use `cargo run -- kvm-demo "Hello from guest"` as a manual smoke test. Verify that the output
 contains `serial output: Hello from guest` followed by
@@ -299,13 +337,43 @@ is insufficient: unexpected VM exits currently also end the loop with `Ok(())`.
   are not collected by the serial console.
 - No automated KVM integration test; CI checks builds and pure logic only.
 
+## Shutdown diagnostic finding (2026-11-29)
+
+With `alpine-standard-3.24.3-x86_64.iso` and guest kernel `6.18.58-0-lts`,
+`system_powerdown` was accepted but the guest did not shut down. VM identity was
+confirmed with pause/resume. BusyBox acpid was running, the executable
+`/etc/acpi/PWRF/00000080` invoked `poweroff`, but no events were logged.
+`LNXPWRBN:00` existed without `physical_node`; the loaded `button` module's
+`acpi-button` platform driver had no bound device and no Power Button input device
+was registered. ACPI itself was enabled.
+
+These symptoms closely match the reported Linux 6.18.57/6.18.58 fixed-power-button
+regression; this remains the likely guest-kernel cause. The successful comparison
+below strengthens that diagnosis, but also changes the Alpine release and kernel
+flavor, so it does not isolate the specific regression by itself. See the
+[kernel regression and patch tests](https://lore-kernel.gnuweeb.org/linux-acpi/20261024105710.593-1-ue081723%40gmail.com/t/).
+The timeout, subsequent status query, and explicit `force-stop` with exit code 0
+were manually confirmed. Starting acpid alone is insufficient on the affected
+image.
+
+Successful comparison image: `alpine-virt-3.22.8-x86_64.iso`, downloaded from the
+[official v3.22 releases](https://dl-cdn.alpinelinux.org/alpine/v3.22/releases/x86_64/).
+SHA-256 verified against `latest-releases.yaml`:
+`93ccf2243ee4fc19c78063774f92ff3d328390bae76bda5bfeaf42db46ce5059`.
+The kernel version extracted from its boot image is `6.12.115-0-virt`.
+Local file: `/tmp/hypervisor-learning/alpine-virt-3.22.8-x86_64.iso` (temporary,
+not committed). The user successfully booted it through the same Rust launcher
+with QEMU 11.1.3 and KVM. After `modprobe button`, the guest listed a Power Button
+with an evdev handler. After `rc-service acpid start`, the Rust `shutdown` command
+ended QEMU and returned successfully to the host shell. No Rust change was needed.
+Use this image as the current manual shutdown reference.
+
 ## Next steps
 
-1. Add an explicit `force-stop` command to the foreground launcher. Reuse
-   `terminate(child)` to kill and reap QEMU, then return successfully from the
-   control loop so the runtime directory is cleaned up. Keep graceful
-   `shutdown` available and return to the prompt on timeout so the operator can
-   decide whether to force-stop. Test with Alpine's ACPI service stopped.
+1. Keep the successful comparison image and its checksum as a reproducible manual
+   test baseline. Timeout, continued control, forced termination, and graceful
+   shutdown have been exercised; graceful shutdown requires working guest ACPI
+   support as well as a running handler.
 2. Enable Alpine's ACPI power-button handler automatically where the guest boot
    setup allows it. The live-ISO test required running `rc-service acpid start`
    inside Alpine before the QMP shutdown request worked. Try configuring the
@@ -324,13 +392,14 @@ Prioritize the QEMU-backed product path:
    QEMU/firmware versions, image provenance and checksum, installation steps,
    serial console, networking, and clean shutdown. Measure baseline resource use.
 3. Define the interface-independent management/domain layer and API contract,
-   including stable VM IDs, persisted definitions, and runtime state. Add a Rust
-   QEMU backend alongside the current learning prototype. Define a
+   including stable VM IDs, persisted definitions, and runtime state. Extend the existing Rust
+   QEMU backend beyond its foreground launcher. Define a
    small VM configuration (name, architecture, RAM, vCPUs, disk, and networking),
    validate it, and launch QEMU with structured process arguments.
-4. Add QMP (QEMU Machine Protocol) control through a per-VM Unix socket for status,
-   shutdown, and lifecycle events. Handle startup failures, process exit, timeouts,
-   and explicit forced shutdown; reap children and clean up runtime files.
+4. Extend the existing QMP control with lifecycle event monitoring and reliable
+   process-exit detection while the prompt is idle. Validate explicit
+   forced shutdown, startup failures, timeouts, child reaping, and
+   runtime cleanup.
 5. Add a dynamic VM registry and resource accounting and validate it with multiple
    concurrent VMs. Give VMs independent writable disks, unique identifiers,
    sockets, and network endpoints. Start with user-mode networking and explicit
@@ -369,8 +438,9 @@ profiling stays a manual or scheduled investigation.
 ## KVM vs. bare-metal VMX
 
 In this project, Linux owns the hardware. KVM exposes virtualization through
-`/dev/kvm`, and this Rust program asks Linux to create and run VMs. VM exits are
-reported back to the process through KVM ioctls.
+`/dev/kvm`. On the product path, QEMU uses KVM and Rust manages QEMU through
+process APIs and QMP. Only the `kvm-demo` learning path uses KVM ioctls directly
+and handles vCPU exits in Rust.
 
 In a bare-metal VMX hypervisor, the hypervisor itself boots on the machine,
 configures CPU virtualization instructions directly, owns physical memory and

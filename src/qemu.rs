@@ -86,20 +86,23 @@ fn control_vm(qmp: &mut qmp::Qmp, child: &mut Child) -> Result<()> {
         let bytes_read = io::stdin().read_line(&mut input)?;
         ensure!(bytes_read > 0, "control input closed");
 
+        let help_text = "Available commands: status, help, pause, resume, shutdown, force-stop";
+
         let command_result: Result<()> = match input.trim() {
             "status" => query_status(qmp).map(|status| {
                 eprintln!("QMP VM status: {status}");
             }),
             "help" => {
-                eprintln!("Available commands: status, help, pause, resume, shutdown");
+                eprintln!("{help_text}");
                 Ok(())
             }
             "pause" => pause_vm(qmp),
             "resume" => resume_vm(qmp),
             "shutdown" => shutdown_vm(qmp, child),
+            "force-stop" => return force_stop_vm(child),
             "" => Ok(()), // Ignore empty input,
             _ => {
-                eprintln!("Unknown command. Available commands: status, help, pause, resume, shutdown");
+                eprintln!("Unknown command. {help_text}");
                 Ok(())
             }
         };
@@ -111,6 +114,10 @@ fn control_vm(qmp: &mut qmp::Qmp, child: &mut Child) -> Result<()> {
             }
         }
     }
+}
+
+fn force_stop_vm(child: &mut Child) -> Result<(), anyhow::Error> {
+    terminate(child)
 }
 
 fn shutdown_vm(qmp: &mut qmp::Qmp, child: &mut Child) -> Result<(), anyhow::Error> {
@@ -190,11 +197,13 @@ fn connect_qmp(socket: &Path, child: &mut Child) -> Result<UnixStream> {
 fn terminate(child: &mut Child) -> Result<()> {
     if child
         .try_wait()
-        .context("check QEMU before cleanup")?
+        .context("Check if QEMU is still running")?
         .is_none()
     {
-        child.kill().context("terminate QEMU after failure")?;
+        child.kill().context("Terminate running QEMU")?;
     }
-    child.wait().context("reap QEMU after failure")?;
+    child
+        .wait()
+        .context("wait for QEMU exit and reap process")?;
     Ok(())
 }

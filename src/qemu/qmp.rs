@@ -132,12 +132,16 @@ mod tests {
                 .unwrap();
             let mut server = BufReader::new(server);
             writeln!(server.get_mut(), "{}", json!({"QMP": {}})).unwrap();
-            for command in ["qmp_capabilities", "query-status"] {
+            for (index, command) in ["qmp_capabilities", "query-status"]
+                .into_iter()
+                .chain(error.then_some("query-status"))
+                .enumerate()
+            {
                 let mut line = String::new();
                 server.read_line(&mut line).unwrap();
                 let request: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(request["execute"], command);
-                let response = if command == "query-status" && error {
+                let response = if command == "query-status" && error && index == 1 {
                     json!({"error": {"class": "GenericError", "desc": "test failure"}, "id": request["id"]})
                 } else {
                     json!({"return": {"status": "running"}, "id": request["id"]})
@@ -161,13 +165,10 @@ mod tests {
     fn reports_command_errors() {
         let (stream, task) = mock(true);
         let mut client = Qmp::new(stream).unwrap();
-        assert!(
-            client
-                .execute("query-status")
-                .unwrap_err()
-                .to_string()
-                .contains("test failure")
-        );
+        let error = client.execute("query-status").unwrap_err();
+        assert!(error.is::<CommandRejected>());
+        assert!(error.to_string().contains("test failure"));
+        assert_eq!(client.execute("query-status").unwrap()["status"], "running");
         task.join().unwrap();
     }
 
