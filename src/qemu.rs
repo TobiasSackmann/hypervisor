@@ -19,67 +19,14 @@ struct RunningVm {
     runtime: tempfile::TempDir,
 }
 
-/// Boots an x86-64 live ISO in the foreground, sharing the terminal with QEMU.
-/// Performs an initial QMP status query; persistent management is not yet implemented.
+/// Starts one x86-64 live VM and runs the foreground control prompt.
+/// Guest console access uses a separate Unix socket; persistent management is not yet implemented.
 pub fn run(iso: &Path) -> Result<()> {
-    ensure!(
-        iso.is_file(),
-        "ISO is not a regular file: {}",
-        iso.display()
-    );
-    let iso = iso.canonicalize().context("resolve ISO path")?;
-
-    // A private, unique directory avoids collisions between VM instances.
-    let runtime = tempfile::Builder::new()
-        .prefix("hypervisor-")
-        .tempdir_in("/tmp")
-        .context("create VM runtime directory")?;
-    let qmp_socket = runtime.path().join("qmp.sock");
-    let endpoint = format!("unix:{},server=on,wait=off", qmp_socket.display());
-
-    let console_socket = runtime.path().join("console.sock");
-    let console_endpoint = format!("unix:{},server=on,wait=off", console_socket.display());
-    eprintln!("Guest console socket: {}", console_socket.display());
-
-    let mut child = Command::new("qemu-system-x86_64")
-        .args(["-accel", "kvm", "-m", "256", "-smp", "1", "-cdrom"])
-        .arg(&iso)
-        .args(["-boot", "order=d", "-nic", "none"])
-        .args(["-display", "none", "-monitor", "none"])
-        .args(["-serial", &console_endpoint])
-        .args(["-qmp", &endpoint])
-        .spawn()
-        .context("start QEMU")?;
-
-    let qmp = (|| -> Result<qmp::Qmp> {
-        let stream = connect_qmp(&qmp_socket, &mut child)?;
-        let mut qmp = qmp::Qmp::new(stream)?;
-        query_version(&mut qmp)?;
-        Ok(qmp)
-    })();
-
-    let mut running_vm = match qmp {
-        Ok(qmp) => RunningVm {
-            child,
-            qmp,
-            runtime,
-        },
-        Err(error) => {
-            if let Err(cleanup) = terminate(&mut child) {
-                let path = runtime.keep();
-                return Err(error.context(format!(
-                    "QEMU cleanup failed: {cleanup:#}; runtime retained at {}",
-                    path.display()
-                )));
-            }
-            return Err(error);
-        }
-    };
-
+    let mut running_vm = start(iso)?;
     let result = control_vm(&mut running_vm.qmp, &mut running_vm.child);
 
     if let Err(error) = result {
-        // Once spawned, every failing setup path must terminate and reap QEMU.
+        // Fatal control errors must terminate and reap QEMU.
         // Retain the runtime directory if cleanup fails, for diagnosis/recovery.
         if let Err(cleanup) = terminate(&mut running_vm.child) {
             let path = running_vm.runtime.keep();
@@ -90,8 +37,60 @@ pub fn run(iso: &Path) -> Result<()> {
         }
         return Err(error);
     }
-
     Ok(())
+}
+
+fn start(iso: &Path) -> Result<RunningVm, anyhow::Error> {
+    ensure!(
+        iso.is_file(),
+        "ISO is not a regular file: {}",
+        iso.display()
+    );
+    let iso = iso.canonicalize().context("resolve ISO path")?;
+    let runtime = tempfile::Builder::new()
+        .prefix("hypervisor-")
+        .tempdir_in("/tmp")
+        .context("create VM runtime directory")?;
+    let qmp_socket = runtime.path().join("qmp.sock");
+    let endpoint = format!("unix:{},server=on,wait=off", qmp_socket.display());
+    let console_socket = runtime.path().join("console.sock");
+    let console_endpoint = format!("unix:{},server=on,wait=off", console_socket.display());
+    eprintln!("Guest console socket: {}", console_socket.display());
+    let mut child = Command::new("qemu-system-x86_64")
+        .args(["-accel", "kvm", "-m", "256", "-smp", "1", "-cdrom"])
+        .arg(&iso)
+        .args(["-boot", "order=d", "-nic", "none"])
+        .args(["-display", "none", "-monitor", "none"])
+        .args(["-serial", &console_endpoint])
+        .args(["-qmp", &endpoint])
+        .spawn()
+        .context("start QEMU")?;
+    let qmp = (|| -> Result<qmp::Qmp> {
+        let stream = connect_qmp(&qmp_socket, &mut child)?;
+        let mut qmp = qmp::Qmp::new(stream)?;
+        query_version(&mut qmp)?;
+        Ok(qmp)
+    })();
+
+    match qmp {
+        Ok(qmp) => {
+            Ok(RunningVm {
+                child,
+                qmp,
+                runtime,
+            })
+        }
+        Err(error) => {
+            if let Err(cleanup) = terminate(&mut child) {
+                let path = runtime.keep();
+                return Err(error.context(format!(
+                    "QEMU cleanup failed: {cleanup:#}; runtime retained at {}",
+                    path.display()
+                )));
+            }
+            Err(error)
+        }
+    }
 }
 
 fn control_vm(qmp: &mut qmp::Qmp, child: &mut Child) -> Result<()> {
