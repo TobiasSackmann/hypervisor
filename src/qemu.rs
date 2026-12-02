@@ -19,11 +19,38 @@ struct RunningVm {
     runtime: tempfile::TempDir,
 }
 
+impl RunningVm {
+    fn status(&mut self) -> Result<String> {
+        query_status(&mut self.qmp)
+    }
+
+    fn console_path(&self) -> std::path::PathBuf {
+        self.runtime.path().join("console.sock")
+    }
+    fn pause(&mut self) -> Result<()> {
+        pause_vm(&mut self.qmp)
+    }
+    fn resume(&mut self) -> Result<()> {
+        resume_vm(&mut self.qmp)
+    }
+    fn shutdown(&mut self) -> Result<()> {
+        shutdown_vm(&mut self.qmp, &mut self.child)
+    }
+    fn force_stop(&mut self) -> Result<()> {
+        force_stop_vm(&mut self.child)
+    }
+}
+
 /// Starts one x86-64 live VM and runs the foreground control prompt.
 /// Guest console access uses a separate Unix socket; persistent management is not yet implemented.
 pub fn run(iso: &Path) -> Result<()> {
     let mut running_vm = start(iso)?;
-    let result = control_vm(&mut running_vm.qmp, &mut running_vm.child);
+    eprintln!(
+        "Guest console socket: {}",
+        running_vm.console_path().display()
+    );
+
+    let result = control_vm(&mut running_vm);
 
     if let Err(error) = result {
         // Fatal control errors must terminate and reap QEMU.
@@ -55,7 +82,7 @@ fn start(iso: &Path) -> Result<RunningVm, anyhow::Error> {
     let endpoint = format!("unix:{},server=on,wait=off", qmp_socket.display());
     let console_socket = runtime.path().join("console.sock");
     let console_endpoint = format!("unix:{},server=on,wait=off", console_socket.display());
-    eprintln!("Guest console socket: {}", console_socket.display());
+
     let mut child = Command::new("qemu-system-x86_64")
         .args(["-accel", "kvm", "-m", "256", "-smp", "1", "-cdrom"])
         .arg(&iso)
@@ -91,9 +118,9 @@ fn start(iso: &Path) -> Result<RunningVm, anyhow::Error> {
     }
 }
 
-fn control_vm(qmp: &mut qmp::Qmp, child: &mut Child) -> Result<()> {
+fn control_vm(vm: &mut RunningVm) -> Result<()> {
     loop {
-        if let Some(exit_status) = child.try_wait().context("check QEMU process")? {
+        if let Some(exit_status) = vm.child.try_wait().context("check QEMU process")? {
             ensure!(
                 exit_status.success(),
                 "QEMU exited unsuccessfully: {exit_status}"
@@ -109,17 +136,17 @@ fn control_vm(qmp: &mut qmp::Qmp, child: &mut Child) -> Result<()> {
         let help_text = "Available commands: status, help, pause, resume, shutdown, force-stop";
 
         let command_result: Result<()> = match input.trim() {
-            "status" => query_status(qmp).map(|status| {
+            "status" => vm.status().map(|status| {
                 eprintln!("QMP VM status: {status}");
             }),
             "help" => {
                 eprintln!("{help_text}");
                 Ok(())
             }
-            "pause" => pause_vm(qmp),
-            "resume" => resume_vm(qmp),
-            "shutdown" => shutdown_vm(qmp, child),
-            "force-stop" => return force_stop_vm(child),
+            "pause" => vm.pause(),
+            "resume" => vm.resume(),
+            "shutdown" => vm.shutdown(),
+            "force-stop" => return vm.force_stop(),
             "" => Ok(()), // Ignore empty input,
             _ => {
                 eprintln!("Unknown command. {help_text}");
