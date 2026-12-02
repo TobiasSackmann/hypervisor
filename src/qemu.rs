@@ -13,6 +13,12 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
+struct RunningVm {
+    child: Child,
+    qmp: qmp::Qmp,
+    runtime: tempfile::TempDir,
+}
+
 /// Boots an x86-64 live ISO in the foreground, sharing the terminal with QEMU.
 /// Performs an initial QMP status query; persistent management is not yet implemented.
 pub fn run(iso: &Path) -> Result<()> {
@@ -28,8 +34,8 @@ pub fn run(iso: &Path) -> Result<()> {
         .prefix("hypervisor-")
         .tempdir_in("/tmp")
         .context("create VM runtime directory")?;
-    let socket = runtime.path().join("qmp.sock");
-    let endpoint = format!("unix:{},server=on,wait=off", socket.display());
+    let qmp_socket = runtime.path().join("qmp.sock");
+    let endpoint = format!("unix:{},server=on,wait=off", qmp_socket.display());
 
     let console_socket = runtime.path().join("console.sock");
     let console_endpoint = format!("unix:{},server=on,wait=off", console_socket.display());
@@ -45,21 +51,38 @@ pub fn run(iso: &Path) -> Result<()> {
         .spawn()
         .context("start QEMU")?;
 
-    let result = (|| -> Result<()> {
-        let stream = connect_qmp(&socket, &mut child)?;
+    let qmp = (|| -> Result<qmp::Qmp> {
+        let stream = connect_qmp(&qmp_socket, &mut child)?;
         let mut qmp = qmp::Qmp::new(stream)?;
-
         query_version(&mut qmp)?;
-        control_vm(&mut qmp, &mut child)?;
-
-        Ok(())
+        Ok(qmp)
     })();
+
+    let mut running_vm = match qmp {
+        Ok(qmp) => RunningVm {
+            child,
+            qmp,
+            runtime,
+        },
+        Err(error) => {
+            if let Err(cleanup) = terminate(&mut child) {
+                let path = runtime.keep();
+                return Err(error.context(format!(
+                    "QEMU cleanup failed: {cleanup:#}; runtime retained at {}",
+                    path.display()
+                )));
+            }
+            return Err(error);
+        }
+    };
+
+    let result = control_vm(&mut running_vm.qmp, &mut running_vm.child);
 
     if let Err(error) = result {
         // Once spawned, every failing setup path must terminate and reap QEMU.
         // Retain the runtime directory if cleanup fails, for diagnosis/recovery.
-        if let Err(cleanup) = terminate(&mut child) {
-            let path = runtime.keep();
+        if let Err(cleanup) = terminate(&mut running_vm.child) {
+            let path = running_vm.runtime.keep();
             return Err(error.context(format!(
                 "QEMU cleanup failed: {cleanup:#}; runtime retained at {}",
                 path.display()
@@ -172,13 +195,13 @@ fn query_version(qmp: &mut qmp::Qmp) -> Result<(), anyhow::Error> {
     Ok(())
 }
 
-fn connect_qmp(socket: &Path, child: &mut Child) -> Result<UnixStream> {
+fn connect_qmp(qmp_socket: &Path, child: &mut Child) -> Result<UnixStream> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(status) = child.try_wait().context("check QEMU startup")? {
             bail!("QEMU exited before QMP was ready: {status}");
         }
-        match UnixStream::connect(socket) {
+        match UnixStream::connect(qmp_socket) {
             Ok(stream) => return Ok(stream),
             Err(error)
                 if matches!(

@@ -127,6 +127,33 @@ deleting temporary disks. Isolation for hostile code must be validated separatel
 The direct-KVM string-output demo is a learning artifact, not the implementation
 of this job feature. Retire it after the learning phase; its history remains in Git.
 
+## Planned application API for VM-isolated processes
+
+Extend ephemeral VM jobs with an application-facing API for starting programs in
+separate minimal Linux VMs. An illustrative name is `spawn_vm_process()`; no such
+API or micro-VM boot profile is implemented yet. Reuse the shared VM manager,
+QEMU/KVM backend, guest execution mechanism, and cleanup logic.
+
+Return an operation or workload handle first, with status, cancellation, output,
+and eventual guest exit-code retrieval. Expose VM identity and network endpoints
+when available. Distinguish VM running, guest execution channel ready, program
+started, and application ready; a QMP running state does not establish any of the
+latter conditions. Support both finite jobs and long-running services, with an
+explicit policy for VM cleanup after program exit or cancellation.
+
+A dedicated guest IP is a planned networking option. User-mode networking with
+host port forwarding can provide initial service access; its guest IP is not
+automatically a host-reachable endpoint. Host-reachable guest addresses require
+an explicit network design, address allocation, and isolation policy. The guest
+program must listen on a port, or use a defined guest agent/communication channel.
+
+Programs require compatible guest architecture, libraries, and runtime dependencies.
+Starting a VM creates a new execution environment, not a transparent continuation
+of a host process with its existing memory or file descriptors. Treat small VM
+size and low startup overhead as goals to measure. This feature follows reliable
+multi-VM lifecycle management and guest program execution; it does not replace
+the current next steps.
+
 ## First product milestone: small VMs on Raspberry Pi
 
 The first use case is running multiple minimal Alpine Linux VMs concurrently on a
