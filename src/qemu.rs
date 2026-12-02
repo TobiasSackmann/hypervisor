@@ -73,13 +73,11 @@ fn start(iso: &Path) -> Result<RunningVm, anyhow::Error> {
     })();
 
     match qmp {
-        Ok(qmp) => {
-            Ok(RunningVm {
-                child,
-                qmp,
-                runtime,
-            })
-        }
+        Ok(qmp) => Ok(RunningVm {
+            child,
+            qmp,
+            runtime,
+        }),
         Err(error) => {
             if let Err(cleanup) = terminate(&mut child) {
                 let path = runtime.keep();
